@@ -1,0 +1,1621 @@
+/**
+ * NeonNav - Cloudflare Workers 单文件导航站 (v2.24 终极精华版)
+ * 以v2.23为标准，精简所有冗余，保留全部核心功能 + 按最新截图优化弹窗UI
+ * 特性全保留：
+ * - 前端申请收录 + 后台审核管理（批量通过/拒绝）
+ * - 添加链接自动抓取元数据 + 粘贴图片上传
+ * - Cache API 缓存优化
+ * - 分类拖拽排序 + 自定义PC/手机列数 + 最大行
+ * - 移动端汉堡菜单 + 横向分类滑动
+ * - Business主题完全适配截图（浅灰输入框 + 亮蓝按钮）
+ */
+
+const CONSTANTS = {
+  VERSION: '2.24.0',
+  DEFAULT_CONFIG: {
+    siteTitle: "NeonNav",
+    siteSubtitle: "探索数字宇宙",
+    footerText: "© 2024 NeonNav. All Rights Reserved.",
+    categories: ["常用", "工具", "设计", "摸鱼"],
+    theme: "neon",
+    showSearch: true,
+    customBackground: "",
+    layout: {},
+    categoryIcons: {}
+  },
+  LANG: {
+    searchPlaceholder: "搜索标题、描述或 URL...",
+    noLinks: "此分类暂无链接",
+    loginFailed: "登录失败，请重试",
+    submitSuccess: "提交成功，等待管理员审核！",
+    submitFail: "提交失败，请稍后重试"
+  },
+  KV: {
+    CONFIG: 'nav_config',
+    LINKS: 'nav_links',
+    PENDING: 'nav_pending'
+  },
+  CACHE_TTL: 60,
+  TOKEN_EXPIRATION: 24 * 60 * 60 * 1000
+};
+
+// ==========================================
+// 1. Worker 主入口
+// ==========================================
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (!env.ADMIN_PASSWORD && path.startsWith('/api/login')) {
+      return jsonResponse({ error: 'Server misconfiguration: ADMIN_PASSWORD not set' }, 500);
+    }
+
+    try {
+      if (path.startsWith('/api/')) {
+        return await handleApiRequest(path, request, env, ctx);
+      }
+
+      if (path.toLowerCase() === '/admin') {
+        return new Response(generateAdminHTML(), {
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'X-Frame-Options': 'DENY',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+
+      return await handleFrontendWithCache(request, env, ctx);
+
+    } catch (e) {
+      return new Response(`Internal Error: ${e.message}`, { status: 500 });
+    }
+  }
+};
+
+// ==========================================
+// 2. 缓存处理逻辑
+// ==========================================
+async function handleFrontendWithCache(request, env, ctx) {
+  if (request.method !== 'GET') return handleFrontendRequest(request, env);
+
+  const cache = caches.default;
+  const cacheKey = new Request(request.url, request);
+
+  let response = await cache.match(cacheKey);
+  if (response) return response;
+
+  response = await handleFrontendRequest(request, env);
+  response.headers.set('Cache-Control', `public, max-age=${CONSTANTS.CACHE_TTL}`);
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+
+  return response;
+}
+
+// ==========================================
+// 3. API 处理逻辑
+// ==========================================
+async function handleApiRequest(path, request, env, ctx) {
+  const method = request.method;
+
+  try {
+    // 公开接口
+    if (path === '/api/data' && method === 'GET') {
+      const cache = caches.default;
+      const cacheKey = new Request(request.url, request);
+      let response = await cache.match(cacheKey);
+      if (!response) {
+        const data = await getAllData(env);
+        response = jsonResponse(data);
+        response.headers.set('Cache-Control', `public, max-age=${CONSTANTS.CACHE_TTL}`);
+        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+      }
+      return response;
+    }
+
+    // 登录
+    if (path === '/api/login' && method === 'POST') {
+      return await handleLogin(request, env);
+    }
+
+    // 访客提交收录
+    if (path === '/api/submit' && method === 'POST') {
+      const link = await request.json();
+      if (!link.url || !link.title) return jsonResponse({ error: 'Missing fields' }, 400);
+     
+      link.id = crypto.randomUUID();
+      link.submittedAt = Date.now();
+      link.title = sanitizeHtml(link.title);
+      link.category = sanitizeHtml(link.category || '默认分类');
+      link.description = sanitizeHtml(link.description || '');
+      link.icon = sanitizeHtml(link.icon || '');
+     
+      const pending = await getKvJson(env, CONSTANTS.KV.PENDING, []);
+      pending.unshift(link);
+      if (pending.length > 100) pending.length = 100;
+     
+      await env.LINKS_DB.put(CONSTANTS.KV.PENDING, JSON.stringify(pending));
+      return jsonResponse({ success: true });
+    }
+
+    // 鉴权接口
+    const auth = await verifyAuth(request, env);
+    if (!auth.valid) {
+      return jsonResponse({ error: 'Unauthorized', code: 401 }, 401);
+    }
+
+    // 获取待审核列表
+    if (path === '/api/pending' && method === 'GET') {
+      const pending = await getKvJson(env, CONSTANTS.KV.PENDING, []);
+      return jsonResponse({ pending });
+    }
+
+    // 批量处理待审核
+    if (path === '/api/pending/batch' && method === 'POST') {
+      const { ids, action } = await request.json();
+      if (!Array.isArray(ids)) return jsonResponse({ error: 'Invalid IDs' }, 400);
+
+      let pending = await getKvJson(env, CONSTANTS.KV.PENDING, []);
+      const linksToAdd = [];
+
+      if (action === 'approve') {
+        const approved = pending.filter(l => ids.includes(l.id));
+        approved.forEach(l => { delete l.submittedAt; });
+        linksToAdd.push(...approved);
+      }
+
+      pending = pending.filter(l => !ids.includes(l.id));
+     
+      await Promise.all([
+        env.LINKS_DB.put(CONSTANTS.KV.PENDING, JSON.stringify(pending)),
+        (async () => {
+          if (linksToAdd.length > 0) {
+            let currentLinks = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+            currentLinks.unshift(...linksToAdd);
+            await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(currentLinks));
+          }
+        })()
+      ]);
+
+      return jsonResponse({ success: true });
+    }
+
+    // 抓取元数据
+    if (path === '/api/fetch-info' && method === 'POST') {
+      const { url } = await request.json();
+      if (!url) return jsonResponse({ error: 'URL required' }, 400);
+      const meta = await fetchWebMeta(url);
+      return jsonResponse({ success: true, data: meta });
+    }
+
+    // 获取全部数据
+    if (path === '/api/all' && method === 'GET') {
+      return jsonResponse(await getAllData(env));
+    }
+
+    // 链接操作
+    if (path === '/api/link') {
+      if (method === 'POST') {
+        const link = await request.json();
+        if (!link.title || !link.url) return jsonResponse({ error: 'Missing required fields' }, 400);
+       
+        link.title = sanitizeHtml(link.title);
+        link.category = sanitizeHtml(link.category || '默认分类');
+        link.badge = sanitizeHtml(link.badge || '');
+        link.badgeBg = sanitizeHtml(link.badgeBg || '');
+
+        const links = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+        if (!link.id) link.id = crypto.randomUUID();
+       
+        const idx = links.findIndex(l => l.id === link.id);
+        if (idx > -1) links[idx] = link;
+        else links.unshift(link);
+       
+        await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links));
+        return jsonResponse({ success: true, data: link });
+      }
+      if (method === 'DELETE') {
+        const { id } = await request.json();
+        let links = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+        links = links.filter(l => l.id !== id);
+        await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links));
+        return jsonResponse({ success: true });
+      }
+    }
+
+    // 批量删除正式链接
+    if (path === '/api/links/batch' && method === 'DELETE') {
+      const { ids } = await request.json();
+      if (!Array.isArray(ids)) return jsonResponse({ error: 'Invalid IDs' }, 400);
+      let links = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+      links = links.filter(l => !ids.includes(l.id));
+      await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links));
+      return jsonResponse({ success: true });
+    }
+
+    // 排序
+    if (path === '/api/links/reorder' && method === 'POST') {
+      const { items } = await request.json();
+      if (!Array.isArray(items)) return jsonResponse({ error: 'Invalid data' }, 400);
+
+      let links = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+      const sortMap = new Map(items.map(i => [i.id, i.sort]));
+     
+      links.forEach(link => {
+        if (sortMap.has(link.id)) link.sort = sortMap.get(link.id);
+      });
+
+      await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links));
+      return jsonResponse({ success: true });
+    }
+
+    // 配置更新
+    if (path === '/api/config' && method === 'POST') {
+      const newConfig = await request.json();
+      if (typeof newConfig.categories === 'string') {
+        newConfig.categories = newConfig.categories.split(/[,，]/).map(c => c.trim()).filter(Boolean);
+      }
+      const currentConfig = await getKvJson(env, CONSTANTS.KV.CONFIG, CONSTANTS.DEFAULT_CONFIG);
+      const mergedConfig = {
+          ...currentConfig,
+          ...newConfig,
+          layout: { ...(currentConfig.layout || {}), ...(newConfig.layout || {}) },
+          categoryIcons: { ...(currentConfig.categoryIcons || {}), ...(newConfig.categoryIcons || {}) }
+      };
+      if (Array.isArray(newConfig.categories)) mergedConfig.categories = newConfig.categories;
+      if (newConfig.layout) mergedConfig.layout = newConfig.layout;
+      if (newConfig.categoryIcons) mergedConfig.categoryIcons = newConfig.categoryIcons;
+
+      await env.LINKS_DB.put(CONSTANTS.KV.CONFIG, JSON.stringify(mergedConfig));
+      return jsonResponse({ success: true, config: mergedConfig });
+    }
+
+    // 备份
+    if (path === '/api/backup' && method === 'GET') {
+      const [config, links] = await Promise.all([
+        getKvJson(env, CONSTANTS.KV.CONFIG, CONSTANTS.DEFAULT_CONFIG),
+        getKvJson(env, CONSTANTS.KV.LINKS, [])
+      ]);
+      return jsonResponse({ meta: { v: CONSTANTS.VERSION, date: new Date().toISOString() }, data: { config, links } });
+    }
+
+    // 恢复
+    if (path === '/api/restore' && method === 'POST') {
+      const backup = await request.json();
+      if (!backup || !backup.data || !Array.isArray(backup.data.links)) return jsonResponse({ error: 'Invalid backup' }, 400);
+      await Promise.all([
+        env.LINKS_DB.put(CONSTANTS.KV.CONFIG, JSON.stringify(backup.data.config || CONSTANTS.DEFAULT_CONFIG)),
+        env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(backup.data.links || []))
+      ]);
+      return jsonResponse({ success: true });
+    }
+
+    return jsonResponse({ error: 'Not Found' }, 404);
+  } catch (e) {
+    return jsonResponse({ error: 'Server Error', message: e.message }, 500);
+  }
+}
+
+// ==========================================
+// 4. 核心辅助函数
+// ==========================================
+async function getAllData(env) {
+  const [config, links] = await Promise.all([
+    getKvJson(env, CONSTANTS.KV.CONFIG, CONSTANTS.DEFAULT_CONFIG),
+    getKvJson(env, CONSTANTS.KV.LINKS, [])
+  ]);
+  return { config, links };
+}
+
+async function fetchWebMeta(targetUrl) {
+  try {
+    const res = await fetch(targetUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' }
+    });
+    const html = await res.text();
+    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const descMatch = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']+)["'][^>]*>/i);
+    const iconMatch = html.match(/<link[^>]*rel=["'](?:shortcut )?icon["'][^>]*href=["']([^"']+)["'][^>]*>/i);
+
+    let icon = '';
+    if (iconMatch && iconMatch[1]) {
+      icon = iconMatch[1];
+      if (!icon.startsWith('http')) {
+        const u = new URL(targetUrl);
+        icon = new URL(icon, u.origin).href;
+      }
+    } else {
+       const u = new URL(targetUrl);
+       icon = `${u.origin}/favicon.ico`;
+    }
+
+    return {
+      title: titleMatch ? titleMatch[1].trim() : '',
+      description: descMatch ? descMatch[1].trim() : '',
+      icon: icon
+    };
+  } catch (e) {
+    return { title: '', description: '', icon: '' };
+  }
+}
+
+async function handleLogin(request, env) {
+  try {
+    const body = await request.json();
+    if (!env.ADMIN_PASSWORD) throw new Error('Setup required');
+    if (body.password === env.ADMIN_PASSWORD) {
+      const token = await createSignedToken(env);
+      return jsonResponse({ success: true, token });
+    }
+    await new Promise(r => setTimeout(r, 2000));
+    return jsonResponse({ success: false, message: 'Invalid credentials' }, 401);
+  } catch (e) {
+    return jsonResponse({ error: 'Login failed' }, 400);
+  }
+}
+
+async function createSignedToken(env) {
+  const secret = env.ADMIN_SECRET || env.ADMIN_PASSWORD;
+  const payload = { sub: 'admin', iat: Date.now(), exp: Date.now() + CONSTANTS.TOKEN_EXPIRATION };
+  const data = btoa(JSON.stringify(payload));
+  const signature = await signData(data, secret);
+  return `${data}.${signature}`;
+}
+
+async function verifyAuth(request, env) {
+  const authHeader = request.headers.get('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return { valid: false };
+  const token = authHeader.split(' ')[1];
+  const [data, signature] = token.split('.');
+  if (!data || !signature) return { valid: false };
+  const secret = env.ADMIN_SECRET || env.ADMIN_PASSWORD;
+  const expectedSignature = await signData(data, secret);
+  if (signature !== expectedSignature) return { valid: false };
+  try {
+    const payload = JSON.parse(atob(data));
+    if (Date.now() > payload.exp) return { valid: false };
+    return { valid: true, payload };
+  } catch (e) { return { valid: false }; }
+}
+
+async function signData(data, secret) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(data));
+  return btoa(String.fromCharCode(...new Uint8Array(signature)));
+}
+
+async function getKvJson(env, key, defaultValue) {
+  try {
+    const val = await env.LINKS_DB.get(key, { type: 'json' });
+    return val === null ? defaultValue : val;
+  } catch (e) { return defaultValue; }
+}
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
+}
+
+function sanitizeHtml(str) {
+  if (typeof str !== 'string') return '';
+  return str.replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[m]));
+}
+
+// ==========================================
+// 5. 前端页面处理 (渲染)
+// ==========================================
+async function handleFrontendRequest(request, env) {
+  const { config, links } = await getAllData(env);
+  const ua = request.headers.get('User-Agent') || '';
+  const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  return new Response(renderFrontendHtml(config, links, isMobile), {
+    headers: { 'Content-Type': 'text/html; charset=utf-8' }
+  });
+}
+
+function renderFrontendHtml(config, links, isMobile) {
+  const configB64 = btoa(unescape(encodeURIComponent(JSON.stringify(config))));
+  const linksB64 = btoa(unescape(encodeURIComponent(JSON.stringify(links))));
+  const langB64 = btoa(unescape(encodeURIComponent(JSON.stringify(CONSTANTS.LANG))));
+  const customBgStyle = config.customBackground ? `body.business { --bg: ${config.customBackground} !important; }` : '';
+  const bodyClass = isMobile ? 'is-mobile' : '';
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>${config.siteTitle}</title>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/remixicon@3.5.0/fonts/remixicon.css" rel="stylesheet">
+ 
+  <style>
+    :root {
+      --bg: #0a0a14; --text: #fff; --sub: #a0a0b0;
+      --card-bg: rgba(255,255,255,0.03); --card-border: rgba(255,255,255,0.1);
+      --main: #00f3ff; --sec: #bc13fe;
+      --glass: blur(12px);
+      --sidebar-w: 240px;
+      --header-h: 64px;
+      --sidebar-bg: rgba(10,10,20,0.8);
+      --header-bg: rgba(10,10,20,0.5);
+      --nav-hover: rgba(255,255,255,0.02);
+    }
+    body.business {
+      --bg: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
+      --text: #333; --sub: #555;
+      --card-bg: rgba(255, 255, 255, 0.65); --card-border: rgba(255, 255, 255, 0.8);
+      --main: #3b82f6; --sec: #8b5cf6;
+      --glass: blur(20px) saturate(150%);
+      --sidebar-bg: rgba(255, 255, 255, 0.5); --header-bg: rgba(255, 255, 255, 0.5);
+      --nav-hover: rgba(255,255,255,0.6);
+    }
+    ${customBgStyle}
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.2); border-radius: 3px; }
+    body { margin: 0; font-family: 'PingFang SC', sans-serif; background: var(--bg); color: var(--text); overflow: hidden; width: 100vw; height: 100vh; background-size: cover; background-position: center; transition: background 0.3s; }
+   
+    #app { display: flex; height: 100%; width: 100%; }
+   
+    #sidebar { width: var(--sidebar-w); background: var(--sidebar-bg); backdrop-filter: var(--glass); border-right: 1px solid var(--card-border); display: flex; flex-direction: column; flex-shrink: 0; z-index: 10; transition: all 0.3s; }
+    .logo-area { padding: 30px 20px; text-align: center; font-size: 24px; font-weight: 800; background: linear-gradient(135deg, var(--main), var(--sec)); -webkit-background-clip: text; color: transparent; cursor: pointer; }
+    .nav-list { flex: 1; overflow-y: auto; padding: 10px 0; }
+   
+    .nav-item {
+        padding: 12px 20px; cursor: pointer; color: var(--sub); transition: 0.2s;
+        display: flex; align-items: center; font-size: 14px;
+        border-left: 3px solid transparent; margin-bottom: 2px;
+    }
+    .nav-item:hover { color: var(--text); background: var(--nav-hover); }
+    .nav-item.active { color: var(--main); background: linear-gradient(90deg, rgba(var(--main),0.1), transparent); border-left-color: var(--main); font-weight: bold; }
+   
+    .nav-item i { width: 24px; text-align: center; margin-right: 12px; flex-shrink: 0; font-size: 16px; }
+    .nav-item img { width: 20px; height: 20px; object-fit: contain; margin-right: 12px; flex-shrink: 0; }
+    .nav-text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.2; }
+   
+    #main { flex: 1; display: flex; flex-direction: column; position: relative; min-width: 0; }
+    .top-bar { height: var(--header-h); display: flex; align-items: center; padding: 0 30px; background: var(--header-bg); backdrop-filter: var(--glass); border-bottom: 1px solid var(--card-border); position: sticky; top: 0; z-index: 5; }
+    .search-input { background: var(--card-bg); border: 1px solid var(--card-border); color: var(--text); padding: 8px 16px; border-radius: 20px; width: 100%; max-width: 320px; outline: none; transition: 0.3s; }
+    .search-input:focus { border-color: var(--main); box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+   
+    #content-scroll { flex: 1; overflow-y: auto; padding: 30px; scroll-behavior: smooth; position: relative; }
+    .cat-section { margin-bottom: 40px; }
+    .cat-header { font-size: 18px; font-weight: bold; margin-bottom: 15px; padding-left: 12px; border-left: 4px solid var(--sec); display: flex; align-items: center; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 15px; }
+   
+    .card {
+      background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 15px;
+      cursor: pointer; transition: 0.3s; display: flex; flex-direction: column;
+      min-height: 100px;
+      height: auto;
+      backdrop-filter: var(--glass); overflow: hidden; position: relative;
+    }
+    .card:hover { transform: translateY(-3px); border-color: var(--main); box-shadow: 0 8px 20px rgba(0,0,0,0.1); }
+    .card-top { display: flex; align-items: center; margin-bottom: 10px; flex-shrink: 0; }
+    .card-icon { width: 36px; height: 36px; border-radius: 50%; margin-right: 12px; object-fit: cover; background: rgba(128,128,128,0.1); flex-shrink: 0; }
+    .card-title { font-weight: bold; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-desc {
+      font-size: 12px; color: var(--sub); line-height: 1.5;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      margin-top: auto;
+    }
+   
+    .card-badge { position: absolute; top: 0; right: 0; background: var(--main); color: #fff; font-size: 10px; padding: 2px 6px; border-bottom-left-radius: 8px; font-weight: bold; z-index: 2; box-shadow: -1px 1px 3px rgba(0,0,0,0.1); }
+    body.business .card-badge { color: #fff; text-shadow: 0 0 2px rgba(0,0,0,0.2); }
+
+    .mobile-header { display: none; height: 60px; padding: 0 15px; align-items: center; justify-content: space-between; background: var(--header-bg); border-bottom: 1px solid var(--card-border); position: fixed; top: 0; left: 0; width: 100%; z-index: 20; backdrop-filter: var(--glass); }
+    .mobile-nav-scroll { display: none; overflow-x: auto; padding: 10px 15px; gap: 10px; background: var(--header-bg); white-space: nowrap; border-bottom: 1px solid var(--card-border); position: fixed; top: 60px; left: 0; width: 100%; z-index: 19; backdrop-filter: var(--glass); }
+    .m-pill { padding: 6px 16px; border-radius: 20px; background: var(--card-bg); color: var(--sub); font-size: 13px; border: 1px solid var(--card-border); display: inline-block; transition: 0.2s; }
+    .m-pill.active { background: var(--main); color: #fff; font-weight: bold; border-color: var(--main); box-shadow: 0 2px 8px rgba(0,0,0,0.2); }
+
+    .hamburger-btn {
+      font-size: 24px; color: var(--text); cursor: pointer;
+      padding: 8px; border-radius: 50%; transition: 0.2s;
+      background: rgba(255,255,255,0.1);
+    }
+    .hamburger-btn:hover { background: rgba(255,255,255,0.2); }
+
+    .mobile-sidebar-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+      z-index: 100; display: none; backdrop-filter: blur(5px);
+    }
+    .mobile-sidebar-overlay.show { display: block; }
+    .mobile-sidebar {
+      position: fixed; left: -280px; top: 0; bottom: 0;
+      width: 260px; background: var(--sidebar-bg); backdrop-filter: var(--glass);
+      border-right: 1px solid var(--card-border); z-index: 101;
+      transition: left 0.3s ease; display: flex; flex-direction: column;
+      overflow-y: auto;
+    }
+    .mobile-sidebar.show { left: 0; }
+
+    @media (max-width: 768px) {
+       #sidebar, .top-bar { display: none !important; }
+       .mobile-header, .mobile-nav-scroll { display: flex !important; }
+       #content-scroll { padding: 12px; padding-top: 130px; }
+       .grid { grid-template-columns: repeat(2, 1fr) !important; gap: 8px !important; }
+       .card { padding: 12px; min-height: 80px; }
+       .card-top { margin-bottom: 6px; }
+       .card-icon { width: 28px; height: 28px; margin-right: 8px; }
+       .card-title { font-size: 13px; }
+       .card-desc { font-size: 11px; line-height: 1.4; -webkit-line-clamp: 2; opacity: 0.8; }
+       .cat-section { scroll-margin-top: 130px; margin-bottom: 30px; }
+    }
+
+    body.is-mobile #sidebar, body.is-mobile .top-bar { display: none !important; }
+    body.is-mobile .mobile-header, body.is-mobile .mobile-nav-scroll { display: flex !important; }
+    body.is-mobile #content-scroll { padding: 12px; padding-top: 130px; }
+    body.is-mobile .grid { grid-template-columns: repeat(2, 1fr) !important; gap: 8px !important; }
+    body.is-mobile .card { padding: 12px; min-height: 80px; }
+    body.is-mobile .card-top { margin-bottom: 6px; }
+    body.is-mobile .card-icon { width: 28px; height: 28px; margin-right: 8px; }
+    body.is-mobile .card-title { font-size: 13px; }
+    body.is-mobile .card-desc { font-size: 11px; line-height: 1.4; -webkit-line-clamp: 2; }
+    body.is-mobile .cat-section { scroll-margin-top: 130px; margin-bottom: 30px; }
+
+    .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.6); backdrop-filter: blur(8px); z-index: 100; display: none; align-items: center; justify-content: center; opacity: 0; transition: 0.2s; }
+    .modal-mask.show { opacity: 1; }
+    .modal-body { background: var(--card-bg); width: 90%; max-width: 500px; padding: 25px; border-radius: 16px; border: 1px solid var(--card-border); position: relative; transform: scale(0.9); transition: 0.2s; backdrop-filter: blur(30px); box-shadow: 0 20px 40px rgba(0,0,0,0.2); max-height: 80vh; display: flex; flex-direction: column; }
+    .modal-mask.show .modal-body { transform: scale(1); }
+    .close-btn { position: absolute; top: 15px; right: 15px; font-size: 24px; cursor: pointer; color: var(--sub); z-index: 10; }
+    #m-desc { color: var(--sub); font-size: 14px; line-height: 1.6; margin-bottom: 20px; overflow-y: auto; word-break: break-word; }
+    #m-desc img { max-width: 100%; height: auto; border-radius: 8px; margin: 10px 0; }
+   
+    .input-row { margin-bottom: 12px; }
+    .input-label { display: block; font-size: 13px; margin-bottom: 5px; color: var(--sub); }
+    .modal-input { width: 100%; padding: 12px 16px; border-radius: 8px; border: 1px solid var(--card-border); background: rgba(0,0,0,0.2); color: var(--text); outline: none; font-size: 14px; }
+    .modal-input:focus { border-color: var(--main); box-shadow: 0 0 0 3px rgba(var(--main),0.15); }
+
+    /* 新增：按截图优化提交收录弹窗（浅灰输入框、亮蓝按钮） */
+    body.business .modal-body { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 20px 40px rgba(0,0,0,0.12); }
+    body.business .modal-input { background: #f8fafc; border-color: #cbd5e1; color: #334155; }
+    body.business .input-label { color: #64748b; }
+    body.business #btn-submit { background: #3b82f6; }
+    body.business .close-btn { color: #94a3b8; }
+
+    #snow { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
+    .flake { position: absolute; top: -10px; color: rgba(255,255,255,0.15); animation: fall linear infinite; }
+    @keyframes fall { to { transform: translateY(105vh) rotate(360deg); } }
+  </style>
+</head>
+<body class="${bodyClass}">
+
+  <div class="mobile-header">
+    <div class="hamburger-btn" onclick="toggleMobileMenu()">
+      <i class="fas fa-bars"></i>
+    </div>
+    <div class="logo-area" id="mobile-logo-trigger" style="padding:0; font-size:20px; background:none; -webkit-text-fill-color: initial; color:var(--main);">${config.siteTitle}</div>
+    <div class="hamburger-btn" onclick="toggleMobileSearch()" style="font-size: 18px;">
+        <i class="fas fa-search"></i>
+    </div>
+  </div>
+ 
+  <div class="mobile-nav-scroll" id="mobile-nav"></div>
+
+  <div id="mobile-search-bar" style="display:none; position:fixed; top:60px; left:0; width:100%; padding:10px; background:var(--header-bg); backdrop-filter:var(--glass); z-index:18; border-bottom:1px solid var(--card-border);">
+     <input type="text" class="search-input" style="max-width:100%" placeholder="${CONSTANTS.LANG.searchPlaceholder}" oninput="doSearch(this.value)">
+  </div>
+
+  <div class="mobile-sidebar-overlay" id="mobile-overlay" onclick="toggleMobileMenu()"></div>
+  <div class="mobile-sidebar" id="mobile-sidebar">
+    <div class="logo-area" style="padding: 20px 15px; font-size: 22px;" onclick="toggleMobileMenu()">${config.siteTitle}</div>
+    <div class="nav-list" id="mobile-nav-list"></div>
+    <div class="nav-item" onclick="openSubmitModal(); toggleMobileMenu();" style="border-top: 1px solid var(--card-border); margin-top: auto;">
+        <i class="fas fa-plus-circle" style="color: var(--main)"></i> <span class="nav-text">申请收录</span>
+    </div>
+    <div style="text-align: center; padding: 20px; font-size: 12px; color: var(--sub);">${config.footerText}</div>
+  </div>
+
+  <div id="app">
+    <div id="sidebar">
+      <div class="logo-area" id="logo-trigger">${config.siteTitle}</div>
+      <div class="nav-list" id="pc-nav"></div>
+     
+      <!-- PC端 申请收录按钮 -->
+      <div style="padding: 15px 20px;">
+        <button onclick="openSubmitModal()" style="width:100%; padding:10px; border-radius:8px; border:1px solid var(--main); background: rgba(var(--main), 0.1); color: var(--main); cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px;">
+            <i class="fas fa-plus-circle"></i> 申请收录
+        </button>
+      </div>
+
+      <div style="text-align: center; padding: 20px; font-size: 12px; color: var(--sub);">${config.footerText}</div>
+    </div>
+   
+    <div id="main">
+      <div class="top-bar" ${config.showSearch ? '' : 'style="display:none"'}>
+        <input type="text" class="search-input" id="search-input" placeholder="${CONSTANTS.LANG.searchPlaceholder}" oninput="doSearch(this.value)">
+      </div>
+      <div id="content-scroll"></div>
+    </div>
+  </div>
+
+  <!-- Detail Modal -->
+  <div class="modal-mask" id="detail-modal" onclick="closeModal(event)">
+    <div class="modal-body">
+      <div class="close-btn" onclick="closeModal()">×</div>
+      <div style="display:flex; align-items:center; margin-bottom:15px; flex-shrink: 0;">
+        <img id="m-icon" src="" onerror="this.src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2NjYyI+PHBhdGggZD0iTTEyIDJDMi40OCAyIDIgMi40OCAyIDEydjhoMnYtOEgydi04aDIwdjhoMnYtOEMyNCAyLjQ4IDIzLjUyIDIgMTIgMnoiLz48L3N2Zz4='" style="width:50px; height:50px; border-radius:10px; margin-right:15px; background:rgba(128,128,128,0.1);">
+        <div style="flex:1; overflow:hidden;">
+          <h3 id="m-title" style="margin:0 0 5px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></h3>
+          <span id="m-cat" style="font-size:12px; background:rgba(120,120,255,0.1); padding:2px 8px; border-radius:4px; color:var(--main);"></span>
+        </div>
+      </div>
+      <div id="m-desc"></div>
+      <a id="m-btn" href="#" target="_blank" style="display:block; width:100%; padding:12px; background:linear-gradient(90deg, var(--sec), var(--main)); color:#fff; text-align:center; border-radius:30px; text-decoration:none; font-weight:bold; box-shadow: 0 4px 15px rgba(0,0,0,0.1); flex-shrink: 0;">立即访问</a>
+    </div>
+  </div>
+
+  <!-- Submit Modal -->
+  <div class="modal-mask" id="submit-modal" onclick="closeModal(event)">
+    <div class="modal-body">
+      <div class="close-btn" onclick="closeModal()">×</div>
+      <h3 style="margin-top:0; color:var(--main); font-size:22px; font-weight:600;">申请收录</h3>
+      <div class="input-row">
+        <label class="input-label">网站标题</label>
+        <input class="modal-input" id="sub-title" placeholder="请输入网站名称">
+      </div>
+      <div class="input-row">
+        <label class="input-label">网站链接 (URL)</label>
+        <input class="modal-input" id="sub-url" placeholder="https://example.com">
+      </div>
+      <div class="input-row">
+        <label class="input-label">所属分类</label>
+        <select class="modal-input" id="sub-cat"></select>
+      </div>
+      <div class="input-row">
+        <label class="input-label">描述</label>
+        <textarea class="modal-input" id="sub-desc" rows="3" placeholder="简短描述网站功能"></textarea>
+      </div>
+      <div class="input-row">
+        <label class="input-label">图标 URL (可选)</label>
+        <input class="modal-input" id="sub-icon" placeholder="图片链接">
+      </div>
+      <button onclick="submitLink()" id="btn-submit" style="width:100%; padding:14px; background:var(--main); color:#fff; border:none; border-radius:8px; font-weight:600; cursor:pointer; font-size:15px; margin-top:8px;">提交审核</button>
+    </div>
+  </div>
+
+  <div class="modal-mask" id="auth-modal">
+    <div class="modal-body" style="background:#fff; color:#333;">
+      <h3 style="margin-top:0">管理登录</h3>
+      <input type="password" id="auth-pwd" placeholder="Enter Password" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:6px; margin:15px 0;">
+      <button onclick="tryLogin()" style="width:100%; padding:10px; background:#333; color:#fff; border:none; border-radius:6px;">Go</button>
+    </div>
+  </div>
+
+  <div id="snow"></div>
+
+<script>
+  const AppConfig = JSON.parse(decodeURIComponent(escape(atob("${configB64}"))));
+  const AppLinks = JSON.parse(decodeURIComponent(escape(atob("${linksB64}"))));
+  const AppLang = JSON.parse(decodeURIComponent(escape(atob("${langB64}"))));
+
+  let isMobileMenuOpen = false;
+  let isMobileSearchOpen = false;
+
+  function toggleMobileMenu() {
+    isMobileMenuOpen = !isMobileMenuOpen;
+    const overlay = document.getElementById('mobile-overlay');
+    const sidebar = document.getElementById('mobile-sidebar');
+    if (isMobileMenuOpen) {
+      overlay.classList.add('show');
+      sidebar.classList.add('show');
+      if(isMobileSearchOpen) toggleMobileSearch();
+    } else {
+      overlay.classList.remove('show');
+      sidebar.classList.remove('show');
+    }
+  }
+
+  function toggleMobileSearch() {
+      isMobileSearchOpen = !isMobileSearchOpen;
+      const bar = document.getElementById('mobile-search-bar');
+      bar.style.display = isMobileSearchOpen ? 'block' : 'none';
+      if(isMobileSearchOpen) bar.querySelector('input').focus();
+  }
+
+  window.onload = () => {
+    if(AppConfig.theme === 'business') document.body.classList.add('business');
+    renderApp();
+    if(AppConfig.theme === 'neon') initSnow();
+    initObserver();
+   
+    let clicks = 0;
+    const clickHandler = () => {
+      if(++clicks >= 5) {
+        clicks = 0;
+        document.getElementById('auth-modal').style.display = 'flex';
+        setTimeout(() => document.getElementById('auth-modal').classList.add('show'), 10);
+      }
+    };
+    document.getElementById('logo-trigger').onclick = clickHandler;
+    document.getElementById('mobile-logo-trigger').onclick = clickHandler;
+
+    const catSelect = document.getElementById('sub-cat');
+    const cats = AppConfig.categories || [];
+    cats.forEach(c => {
+        const opt = document.createElement('option');
+        opt.value = c; opt.innerText = c;
+        catSelect.appendChild(opt);
+    });
+  };
+
+  function renderApp() {
+    const configCats = AppConfig.categories || [];
+    const linkCats = [...new Set(AppLinks.map(l => l.category).filter(Boolean))];
+    const categories = [...new Set([...configCats, ...linkCats])];
+    const layout = AppConfig.layout || {};
+    const icons = AppConfig.categoryIcons || {};
+   
+    if (categories.length === 0) categories.push('默认分类');
+
+    const pcNav = document.getElementById('pc-nav');
+    const mNav = document.getElementById('mobile-nav');
+    const mobileNavList = document.getElementById('mobile-nav-list');
+    const content = document.getElementById('content-scroll');
+   
+    pcNav.innerHTML = ''; mNav.innerHTML = ''; mobileNavList.innerHTML = ''; content.innerHTML = '';
+   
+    const isMobile = window.innerWidth <= 768 || document.body.classList.contains('is-mobile');
+
+    categories.forEach((cat, index) => {
+      const sectionId = \`section-\${index}\`;
+     
+      const iconVal = icons[cat] || 'fas fa-folder';
+      let iconHtml = iconVal.includes('.') || iconVal.startsWith('data:') ? \`<img src="\${iconVal}">\` : \`<i class="\${iconVal}"></i>\`;
+     
+      const pcItem = document.createElement('div');
+      pcItem.className = 'nav-item';
+      pcItem.dataset.target = sectionId;
+      pcItem.innerHTML = \`\${iconHtml} <span class="nav-text">\${cat}</span>\`;
+      pcItem.onclick = () => { scrollToSection(sectionId); if(isMobile) toggleMobileMenu(); };
+      pcNav.appendChild(pcItem);
+
+      const pill = document.createElement('div');
+      pill.className = 'm-pill';
+      pill.dataset.target = sectionId;
+      pill.innerText = cat;
+      pill.onclick = () => scrollToSection(sectionId);
+      mNav.appendChild(pill);
+
+      const mobileItem = document.createElement('div');
+      mobileItem.className = 'nav-item';
+      mobileItem.dataset.target = sectionId;
+      mobileItem.innerHTML = \`\${iconHtml} <span class="nav-text">\${cat}</span>\`;
+      mobileItem.onclick = () => { scrollToSection(sectionId); toggleMobileMenu(); };
+      mobileNavList.appendChild(mobileItem);
+
+      const links = AppLinks.filter(l => l.category === cat).sort((a,b) => (a.sort||0)-(b.sort||0));
+      const sec = document.createElement('div');
+      sec.id = sectionId;
+      sec.className = 'cat-section';
+     
+      let gridStyle = '';
+      const catLayout = layout[cat] || {};
+      const pcCols = catLayout.pcCols || 0;
+      const moCols = catLayout.moCols || 0;
+      const maxRows = catLayout.maxRows || 0;
+      if(isMobile) { if(moCols > 0) gridStyle = \`grid-template-columns: repeat(\${moCols}, 1fr) !important;\`; }
+      else { if(pcCols > 0) gridStyle = \`grid-template-columns: repeat(\${pcCols}, 1fr);\`; }
+
+      let displayLinks = links;
+      if (maxRows > 0) {
+          const cols = isMobile ? (moCols || 2) : (pcCols || 6);
+          displayLinks = links.slice(0, cols * maxRows);
+      }
+
+      let cardsHtml = '';
+      if(displayLinks.length > 0) {
+          cardsHtml = displayLinks.map(l => {
+            const summary = (l.description || '暂无描述').replace(/<[^>]+>/g, '');
+            const badgeHtml = l.badge ? \`<div class="card-badge" style="background:\${l.badgeBg || 'var(--main)'}">\${l.badge}</div>\` : '';
+            const fallback = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzg4OCI+PHBhdGggZD0iTTEyIDJDMi40OCAyIDIgMi40OCAyIDEydjhoMnYtOEgydi04aDIwdjhoMnYtOEMyNCAyLjQ4IDIzLjUyIDIgMTIgMnoiLz48L3N2Zz4=";
+            return \`
+            <div class="card" onclick="openDetail('\${l.id}')">
+              \${badgeHtml}
+              <div class="card-top">
+                <img class="card-icon" src="\${l.icon}" onerror="this.src='\${fallback}'">
+                <div class="card-title">\${l.title}</div>
+              </div>
+              <div class="card-desc">\${summary}</div>
+              <div style="display:none" class="search-keywords">\${l.url}</div>
+            </div>
+          \`}).join('');
+      } else {
+          cardsHtml = \`<div style="color:var(--sub); font-size:13px; padding:10px;">\${AppLang.noLinks}</div>\`;
+      }
+
+      sec.innerHTML = \`<div class="cat-header">\${cat}</div><div class="grid" style="\${gridStyle}">\${cardsHtml}</div>\`;
+      content.appendChild(sec);
+    });
+  }
+
+  function scrollToSection(id) {
+    const el = document.getElementById(id);
+    const container = document.getElementById('content-scroll');
+    if(el && container) {
+      const isMobile = window.innerWidth <= 768 || document.body.classList.contains('is-mobile');
+      const headerH = isMobile ? 110 : 70;
+      const topPos = el.offsetTop - headerH;
+      container.scrollTo({ top: topPos, behavior: 'smooth' });
+      highlightNav(id);
+    }
+  }
+
+  function initObserver() {
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if(entry.isIntersecting) highlightNav(entry.target.id);
+      });
+    }, { root: document.getElementById('content-scroll'), threshold: 0.1, rootMargin: "-10% 0px -80% 0px" });
+    document.querySelectorAll('.cat-section').forEach(el => observer.observe(el));
+  }
+
+  function highlightNav(id) {
+    document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.target === id));
+    document.querySelectorAll('.m-pill').forEach(el => {
+      const isActive = el.dataset.target === id;
+      el.classList.toggle('active', isActive);
+      if(isActive) el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    });
+  }
+
+  function openDetail(id) {
+    const link = AppLinks.find(l => l.id === id);
+    if(!link) return;
+    document.getElementById('m-icon').src = link.icon;
+    document.getElementById('m-title').innerText = link.title;
+    document.getElementById('m-cat').innerText = link.category;
+    document.getElementById('m-desc').innerHTML = link.description || '没有描述';
+    document.getElementById('m-btn').href = link.url;
+    const modal = document.getElementById('detail-modal');
+    modal.style.display = 'flex';
+    setTimeout(() => modal.classList.add('show'), 10);
+  }
+
+  function openSubmitModal() {
+    const modal = document.getElementById('submit-modal');
+    modal.style.display = 'flex';
+    setTimeout(() => modal.classList.add('show'), 10);
+  }
+
+  async function submitLink() {
+    const title = document.getElementById('sub-title').value;
+    const url = document.getElementById('sub-url').value;
+    const cat = document.getElementById('sub-cat').value;
+    const desc = document.getElementById('sub-desc').value;
+    const icon = document.getElementById('sub-icon').value;
+    const btn = document.getElementById('btn-submit');
+
+    if(!title || !url) return alert('请输入标题和网址');
+
+    btn.disabled = true;
+    btn.innerText = '提交中...';
+
+    try {
+        const res = await fetch('/api/submit', {
+            method: 'POST',
+            body: JSON.stringify({ title, url, category: cat, description: desc, icon })
+        });
+        const json = await res.json();
+        if(json.success) {
+            alert(AppLang.submitSuccess);
+            closeModal();
+            document.getElementById('sub-title').value = '';
+            document.getElementById('sub-url').value = '';
+            document.getElementById('sub-desc').value = '';
+            document.getElementById('sub-icon').value = '';
+        } else {
+            alert(AppLang.submitFail);
+        }
+    } catch(e) {
+        alert('Error');
+    } finally {
+        btn.disabled = false;
+        btn.innerText = '提交审核';
+    }
+  }
+
+  function closeModal(e) {
+    if(e && e.target !== e.currentTarget && !e.target.classList.contains('close-btn')) return;
+    const modal = document.querySelector('.modal-mask.show');
+    if(modal) {
+      modal.classList.remove('show');
+      setTimeout(() => modal.style.display = 'none', 200);
+    }
+  }
+
+  function doSearch(val) {
+    val = val.toLowerCase().trim();
+    document.querySelectorAll('.card').forEach(card => {
+      const title = card.querySelector('.card-title').innerText.toLowerCase();
+      const desc = card.querySelector('.card-desc').innerText.toLowerCase();
+      const keywords = card.querySelector('.search-keywords') ? card.querySelector('.search-keywords').innerText.toLowerCase() : '';
+     
+      const match = title.includes(val) || desc.includes(val) || keywords.includes(val);
+      card.style.display = match ? 'flex' : 'none';
+    });
+  }
+
+  async function tryLogin() {
+    const pwd = document.getElementById('auth-pwd').value;
+    const res = await fetch('/api/login', { method:'POST', body: JSON.stringify({password: pwd}) });
+    const data = await res.json();
+    if(data.success) {
+      localStorage.setItem('neon_token', data.token);
+      window.location.href = '/admin';
+    } else {
+      alert(AppLang.loginFailed);
+    }
+  }
+
+  function initSnow() {
+    const c = document.getElementById('snow');
+    for(let i=0; i<40; i++) {
+      const d = document.createElement('div');
+      d.className = 'flake';
+      d.innerHTML = 'Ψ';
+      d.style.left = Math.random()*100 + '%';
+      d.style.fontSize = (10 + Math.random()*15) + 'px';
+      d.style.animationDuration = (3 + Math.random()*5) + 's';
+      d.style.animationDelay = (Math.random()*5) + 's';
+      c.appendChild(d);
+    }
+  }
+</script>
+</body>
+</html>`;
+}
+
+// ==========================================
+// 6. 后台管理页面 (HTML)
+// ==========================================
+function generateAdminHTML() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NeonNav Admin</title>
+<link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/remixicon@3.5.0/fonts/remixicon.css" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Sortable/1.15.0/Sortable.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Segoe UI', sans-serif; background: #f1f5f9; color: #334155; height: 100vh; display: flex; overflow: hidden; }
+ 
+  aside { width: 260px; background: #1e293b; color: #fff; display: flex; flex-direction: column; flex-shrink: 0; }
+  .brand { height: 64px; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: bold; background: #0f172a; border-bottom: 1px solid #334155; }
+  .nav { flex: 1; padding: 20px 0; overflow-y: auto; }
+  .nav-item { padding: 15px 25px; color: #94a3b8; cursor: pointer; transition: 0.2s; display: flex; align-items: center; text-decoration: none; border-left: 3px solid transparent; }
+  .nav-item:hover { background: #334155; color: #fff; }
+  .nav-item.active { background: #334155; color: #fff; border-left-color: #3b82f6; }
+  .user-info { padding: 20px; border-top: 1px solid #334155; text-align: center; color: #94a3b8; font-size: 13px; }
+
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  header { height: 64px; background: #fff; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; justify-content: space-between; padding: 0 30px; }
+  .page-title { font-size: 18px; font-weight: 600; }
+  .content { flex: 1; overflow-y: auto; padding: 30px; }
+
+  .card { background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); padding: 25px; margin-bottom: 25px; border: 1px solid #e2e8f0; }
+  .card-h { font-size: 16px; font-weight: bold; margin-bottom: 20px; border-bottom: 1px solid #f1f5f9; padding-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+ 
+  .btn { padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-size: 13px; font-weight: 500; transition: 0.2s; color: #fff; display: inline-flex; align-items: center; }
+  .btn-primary { background: #3b82f6; }
+  .btn-primary:hover { background: #2563eb; }
+  .btn-danger { background: #ef4444; }
+  .btn-danger:hover { background: #dc2626; }
+  .btn-success { background: #10b981; }
+  .btn-sm { padding: 4px 10px; font-size: 12px; margin-left: 5px; }
+
+  .form-group { margin-bottom: 18px; }
+  .label { display: block; margin-bottom: 6px; font-weight: 500; font-size: 14px; color: #475569; }
+  .input-group { display: flex; gap: 10px; }
+  .input, .select { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; outline: none; transition: 0.2s; }
+  .input:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.1); }
+  .textarea { min-height: 80px; resize: vertical; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; padding: 12px 15px; background: #f8fafc; font-weight: 600; color: #475569; border-bottom: 1px solid #e2e8f0; }
+  td { padding: 12px 15px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+ 
+  .badge-preview { display: inline-block; padding: 1px 5px; font-size: 10px; color: #fff; background: #3b82f6; border-radius: 4px; margin-left: 6px; vertical-align: text-top; line-height: 1.4; font-weight: normal; }
+
+  .draggable-item { cursor: grab; background: #fff; }
+  .draggable-item:active { cursor: grabbing; }
+  .sortable-ghost { opacity: 0.4; background: #e2e8f0; }
+
+  #login-layer { position: fixed; inset: 0; background: #1e293b; z-index: 999; display: flex; align-items: center; justify-content: center; }
+  .login-box { background: #fff; padding: 40px; border-radius: 12px; width: 360px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1); text-align: center; }
+
+  .tab-view { display: none; }
+  .tab-view.active { display: block; animation: fade 0.3s; }
+  @keyframes fade { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+ 
+  .toast { position: fixed; top: 20px; right: 20px; background: #10b981; color: #fff; padding: 12px 20px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); transform: translateX(120%); transition: 0.3s; z-index: 1000; }
+  .toast.show { transform: translateX(0); }
+  .toast.error { background: #ef4444; }
+ 
+  .cat-list { display: flex; flex-direction: column; gap: 10px; }
+  .cat-row { display: flex; align-items: center; background: #f8fafc; border: 1px solid #e2e8f0; padding: 10px 15px; border-radius: 6px; gap: 15px; }
+  .cat-drag { cursor: grab; color: #94a3b8; }
+  .cat-input { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 13px; }
+  .cat-input.name { width: 120px; font-weight: bold; }
+  .cat-input.icon { width: 100px; }
+  .cat-input.num { width: 60px; text-align: center; }
+  .cat-actions { margin-left: auto; }
+</style>
+</head>
+<body>
+
+  <!-- Login -->
+  <div id="login-layer">
+    <div class="login-box">
+      <h2 style="margin-top:0; color:#1e293b;">Admin Login</h2>
+      <div class="form-group">
+        <input type="password" class="input" id="pwd" placeholder="Enter Password">
+      </div>
+      <button class="btn btn-primary" style="width:100%; justify-content: center; padding: 12px;" onclick="doLogin()">Sign In</button>
+    </div>
+  </div>
+
+  <!-- Layout -->
+  <aside>
+    <div class="brand"><i class="fas fa-rocket" style="margin-right:10px;"></i> NeonNav</div>
+    <div class="nav">
+      <div class="nav-item active" onclick="setTab('links', this)"><i class="fas fa-link"></i> 链接管理</div>
+      <div class="nav-item" onclick="setTab('audit', this)"><i class="fas fa-check-circle"></i> 审核管理</div>
+      <div class="nav-item" onclick="setTab('cats', this)"><i class="fas fa-th-list"></i> 分类管理</div>
+      <div class="nav-item" onclick="setTab('config', this)"><i class="fas fa-cog"></i> 系统配置</div>
+    </div>
+    <div class="user-info">
+      <div style="margin-bottom:10px;">Administrator</div>
+      <button class="btn btn-danger btn-sm" onclick="logout()">Logout</button>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="page-title" id="page-title">链接管理</div>
+      <div><a href="/" target="_blank" class="btn btn-success"><i class="fas fa-external-link-alt" style="margin-right:5px;"></i> 预览首页</a></div>
+    </header>
+
+    <div class="content">
+     
+      <!-- 1. Links Tab -->
+      <div id="view-links" class="tab-view active">
+        <!-- Editor Card -->
+        <div class="card" id="editor" style="display:none; border-left: 4px solid #3b82f6;">
+          <div class="card-h">
+            <span id="editor-title">添加链接</span>
+            <button class="btn btn-sm" style="background:#ddd; color:#333;" onclick="hideEditor()">取消</button>
+          </div>
+          <input type="hidden" id="e-id">
+         
+          <!-- URL行带自动获取按钮 -->
+          <div class="form-group">
+             <label class="label">链接 URL</label>
+             <div class="input-group">
+                <input class="input" id="e-url" placeholder="https://example.com" onblur="checkAutoFill(this.value)">
+                <button class="btn btn-success" type="button" onclick="autoFillMeta()" title="自动抓取标题和图标"><i class="fas fa-magic"></i> 获取信息</button>
+             </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+            <div class="form-group"><label class="label">标题</label><input class="input" id="e-title"></div>
+            <div class="form-group"><label class="label">图标 URL (支持粘贴上传)</label><input class="input" id="e-icon"></div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 20px;">
+            <div class="form-group"><label class="label">分类</label>
+              <input class="input" list="cat-list" id="e-cat" placeholder="选择或输入">
+              <datalist id="cat-list"></datalist>
+            </div>
+            <div class="form-group"><label class="label">排序 (大在前)</label><input type="number" class="input" id="e-sort" value="0"></div>
+          </div>
+         
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+             <div class="form-group"><label class="label">角标文字 (选填)</label><input class="input" id="e-badge" placeholder="例如: Hot"></div>
+             <div class="form-group"><label class="label">角标颜色 (选填)</label><input class="input" id="e-badge-bg" placeholder="例如: #ff0000"></div>
+          </div>
+          <div class="form-group"><label class="label">描述 (支持粘贴图片 / HTML)</label><textarea class="input textarea" id="e-desc"></textarea></div>
+          <button class="btn btn-primary" onclick="saveLink()">保存提交</button>
+        </div>
+
+        <!-- Table Card -->
+        <div class="card">
+          <div class="card-h">
+            <span>链接列表 (支持拖拽排序)</span>
+            <div>
+              <button class="btn btn-danger" onclick="batchDel()">批量删除</button>
+              <button class="btn btn-primary" style="margin-left:10px;" onclick="showEditor()">+ 新增链接</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table id="link-table">
+              <thead><tr><th width="40"><input type="checkbox" id="check-all"></th><th>信息</th><th>分类</th><th>排序</th><th width="150">操作</th></tr></thead>
+              <tbody id="sortable-list"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Audit Tab -->
+      <div id="view-audit" class="tab-view">
+         <div class="card">
+            <div class="card-h">
+               <span>待审核列表 <small style="color:#666; font-weight:normal">(访客提交)</small></span>
+               <div>
+                  <button class="btn btn-success" onclick="batchAudit('approve')">批量通过</button>
+                  <button class="btn btn-danger" style="margin-left:10px;" onclick="batchAudit('delete')">批量拒绝</button>
+               </div>
+            </div>
+            <div style="overflow-x:auto;">
+               <table id="audit-table">
+                  <thead><tr><th width="40"><input type="checkbox" id="audit-check-all"></th><th>信息</th><th>分类</th><th width="150">操作</th></tr></thead>
+                  <tbody id="audit-list">
+                    <tr><td colspan="4" style="text-align:center; padding:20px;">暂无待审核数据</td></tr>
+                  </tbody>
+               </table>
+            </div>
+         </div>
+      </div>
+
+      <!-- 2. Category Tab -->
+      <div id="view-cats" class="tab-view">
+        <div class="card">
+          <div class="card-h">
+            <span>分类管理 (拖拽排序)</span>
+            <button class="btn btn-primary" onclick="addCatRow()">+ 添加分类</button>
+          </div>
+          <div style="background: #f1f5f9; padding: 10px; font-size: 12px; color: #666; margin-bottom: 10px; border-radius: 4px;">
+            <div style="display: flex; gap: 15px; padding-left: 30px;">
+              <span style="width: 120px;">分类名称</span>
+              <span style="width: 100px;">图标</span>
+              <span style="width: 60px; text-align: center;">PC列</span>
+              <span style="width: 60px; text-align: center;">手机列</span>
+              <span style="width: 60px; text-align: center;">最大行</span>
+            </div>
+          </div>
+          <div id="cat-list-container" class="cat-list"></div>
+          <div style="margin-top: 20px; text-align: right;">
+             <button class="btn btn-success" onclick="saveCatConfig()">保存分类设置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Config Tab -->
+      <div id="view-config" class="tab-view">
+        <div class="card">
+          <div class="card-h">基本设置</div>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+            <div class="form-group"><label class="label">网站标题</label><input class="input" id="c-title"></div>
+            <div class="form-group"><label class="label">副标题</label><input class="input" id="c-sub"></div>
+          </div>
+          <div class="form-group"><label class="label">页脚文字</label><input class="input" id="c-footer"></div>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+            <div class="form-group"><label class="label">主题风格</label>
+              <select class="input" id="c-theme">
+                <option value="neon">霓虹科技 (Neon)</option>
+                <option value="business">清新磨砂 (Light Glass)</option>
+              </select>
+            </div>
+            <div class="form-group"><label class="label">自定义背景 (CSS)</label>
+              <input class="input" id="c-bg" placeholder="如 #f0f0f0">
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="saveConfig()">保存配置</button>
+        </div>
+       
+        <div class="card" style="border-left: 4px solid #10b981;">
+          <div class="card-h">数据备份与恢复</div>
+          <div class="btn-group" style="display:flex; gap:10px;">
+            <button class="btn btn-primary" onclick="exportData()"><i class="fas fa-download"></i> 导出备份</button>
+            <button class="btn btn-danger" onclick="document.getElementById('import-file').click()"><i class="fas fa-upload"></i> 恢复备份</button>
+            <input type="file" id="import-file" style="display:none" accept=".json" onchange="importData(this)">
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </main>
+
+  <div id="toast" class="toast">操作成功</div>
+
+  <script>
+    let TOKEN = localStorage.getItem('neon_token') || '';
+    let DATA = { config: {}, links: [] };
+    let PENDING = [];
+    let linkSortable, catSortable;
+
+    if(TOKEN) {
+      document.getElementById('login-layer').style.display = 'none';
+      loadAll();
+      loadPending();
+    }
+   
+    async function doLogin() {
+      const pwd = document.getElementById('pwd').value;
+      const res = await fetch('/api/login', { method:'POST', body: JSON.stringify({password:pwd}) });
+      const json = await res.json();
+      if(json.success) {
+        TOKEN = json.token;
+        localStorage.setItem('neon_token', TOKEN);
+        document.getElementById('login-layer').style.display = 'none';
+        loadAll();
+        loadPending();
+      } else {
+        showToast(json.message || '密码错误', true);
+      }
+    }
+   
+    function logout() { localStorage.removeItem('neon_token'); location.reload(); }
+   
+    function setTab(tab, el) {
+      document.querySelectorAll('.nav-item').forEach(d => d.classList.remove('active'));
+      el.classList.add('active');
+      document.querySelectorAll('.tab-view').forEach(d => d.classList.remove('active'));
+      document.getElementById('view-'+tab).classList.add('active');
+      document.getElementById('page-title').innerText = el.innerText;
+      if(tab === 'audit') loadPending();
+    }
+   
+    async function loadAll() {
+      try {
+        const res = await fetch('/api/all', { headers: { 'Authorization': 'Bearer '+TOKEN } });
+        if(res.status === 401) return logout();
+        DATA = await res.json();
+       
+        DATA.links.sort((a,b) => (a.sort||0) - (b.sort||0));
+
+        renderTable();
+        fillConfig();
+        renderCatManager();
+        updateCatList();
+       
+        initSortable();
+
+      } catch(e) {
+        showToast('Load failed', true);
+      }
+    }
+
+    async function loadPending() {
+        try {
+            const res = await fetch('/api/pending', { headers: { 'Authorization': 'Bearer '+TOKEN } });
+            const json = await res.json();
+            PENDING = json.pending || [];
+            renderAuditTable();
+        } catch(e) {}
+    }
+
+    function renderAuditTable() {
+        const tbody = document.getElementById('audit-list');
+        if(!PENDING.length) return tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:20px;">暂无待审核数据</td></tr>';
+       
+        tbody.innerHTML = PENDING.map(l => \`
+          <tr data-id="\${l.id}">
+             <td><input type="checkbox" class="audit-chk" value="\${l.id}"></td>
+             <td>
+                <div style="font-weight:bold;">\${l.title}</div>
+                <div style="font-size:12px; color:#666;">\${l.url}</div>
+                <div style="font-size:12px; color:#999; max-width:200px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">\${l.description||'无描述'}</div>
+             </td>
+             <td><span style="background:#fef3c7; color:#d97706; padding:2px 8px; border-radius:4px; font-size:12px;">\${l.category}</span></td>
+             <td>
+                <button class="btn btn-success btn-sm" onclick="auditOne('\${l.id}', 'approve')">通过</button>
+                <button class="btn btn-danger btn-sm" onclick="auditOne('\${l.id}', 'delete')">拒绝</button>
+             </td>
+          </tr>
+        \`).join('');
+
+        document.getElementById('audit-check-all').onclick = function() {
+            document.querySelectorAll('.audit-chk').forEach(c => c.checked = this.checked);
+        }
+    }
+
+    async function auditOne(id, action) {
+        await fetch('/api/pending/batch', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer '+TOKEN },
+            body: JSON.stringify({ ids: [id], action })
+        });
+        showToast(action === 'approve' ? '已通过' : '已拒绝');
+        loadPending();
+        if(action === 'approve') loadAll();
+    }
+
+    async function batchAudit(action) {
+        const ids = Array.from(document.querySelectorAll('.audit-chk:checked')).map(c => c.value);
+        if(!ids.length) return showToast('请先选择', true);
+        if(!confirm(\`确定\${action==='approve'?'通过':'删除'}这 \${ids.length} 项吗？\`)) return;
+
+        await fetch('/api/pending/batch', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer '+TOKEN },
+            body: JSON.stringify({ ids, action })
+        });
+        showToast('操作成功');
+        loadPending();
+        if(action === 'approve') loadAll();
+    }
+
+    function checkAutoFill(url) {}
+
+    async function autoFillMeta() {
+        const url = document.getElementById('e-url').value;
+        if(!url || !url.startsWith('http')) return showToast('请输入完整URL', true);
+       
+        const btn = document.querySelector('button[onclick="autoFillMeta()"]');
+        const originText = btn.innerHTML;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 抓取中...';
+        btn.disabled = true;
+
+        try {
+            const res = await fetch('/api/fetch-info', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer '+TOKEN },
+                body: JSON.stringify({url})
+            });
+            const json = await res.json();
+            if(json.success && json.data) {
+                const { title, description, icon } = json.data;
+                if(title) document.getElementById('e-title').value = title;
+                if(description) document.getElementById('e-desc').value = description;
+                if(icon) document.getElementById('e-icon').value = icon;
+                showToast('信息抓取成功');
+            } else {
+                showToast('抓取失败，请手动填写', true);
+            }
+        } catch(e) {
+            showToast('请求错误', true);
+        } finally {
+            btn.innerHTML = originText;
+            btn.disabled = false;
+        }
+    }
+
+    function renderCatManager() {
+        const container = document.getElementById('cat-list-container');
+        container.innerHTML = '';
+        const configCats = DATA.config.categories || [];
+        const linkCats = [...new Set(DATA.links.map(l => l.category).filter(Boolean))];
+        const allCats = [...new Set([...configCats, ...linkCats])];
+        const layout = DATA.config.layout || {};
+        const icons = DATA.config.categoryIcons || {};
+
+        allCats.forEach(cat => addCatRow(cat, layout[cat], icons[cat]));
+       
+        if(catSortable) catSortable.destroy();
+        catSortable = new Sortable(container, { animation: 150, handle: '.cat-drag', ghostClass: 'sortable-ghost' });
+    }
+
+    function addCatRow(name='', l={}, icon='') {
+        const container = document.getElementById('cat-list-container');
+        const div = document.createElement('div');
+        div.className = 'cat-row';
+        div.innerHTML = \`
+            <i class="fas fa-bars cat-drag"></i>
+            <input type="text" class="cat-input name" value="\${name}" placeholder="分类名称">
+            <input type="text" class="cat-input icon" value="\${icon||''}" placeholder="图标代码">
+            <input type="number" class="cat-input num pc-col" value="\${l?.pcCols||0}" placeholder="0">
+            <input type="number" class="cat-input num mo-col" value="\${l?.moCols||0}" placeholder="0">
+            <input type="number" class="cat-input num rows" value="\${l?.maxRows||0}" placeholder="0">
+            <div class="cat-actions">
+                <button class="btn btn-danger btn-sm" onclick="this.parentElement.parentElement.remove()"><i class="fas fa-trash"></i></button>
+            </div>
+        \`;
+        container.appendChild(div);
+    }
+
+    async function saveCatConfig() {
+        const rows = document.querySelectorAll('#cat-list-container .cat-row');
+        const rawCategories = [];
+        const layout = {};
+        const categoryIcons = {};
+
+        rows.forEach(row => {
+            const name = row.querySelector('.name').value.trim();
+            if(!name) return;
+            rawCategories.push(name);
+            const icon = row.querySelector('.icon').value.trim();
+            if(icon) categoryIcons[name] = icon;
+            layout[name] = {
+                pcCols: parseInt(row.querySelector('.pc-col').value) || 0,
+                moCols: parseInt(row.querySelector('.mo-col').value) || 0,
+                maxRows: parseInt(row.querySelector('.rows').value) || 0
+            };
+        });
+       
+        DATA.config.categories = [...new Set(rawCategories)];
+        DATA.config.layout = layout;
+        DATA.config.categoryIcons = categoryIcons;
+
+        try {
+            const res = await fetch('/api/config', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer '+TOKEN },
+                body: JSON.stringify(DATA.config)
+            });
+            const json = await res.json();
+            if(json.success) {
+                showToast('分类配置已保存');
+                loadAll();
+            } else {
+                showToast('保存失败', true);
+            }
+        } catch(e) { showToast('Error', true); }
+    }
+
+    function initSortable() {
+        const el = document.getElementById('sortable-list');
+        if(linkSortable) linkSortable.destroy();
+        linkSortable = new Sortable(el, {
+            animation: 150, handle: 'tr', ghostClass: 'sortable-ghost',
+            onEnd: function (evt) {
+                const rows = document.querySelectorAll('#sortable-list tr');
+                const updates = [];
+                rows.forEach((row, index) => {
+                    const id = row.getAttribute('data-id');
+                    updates.push({ id: id, sort: index });
+                    row.querySelector('.sort-val').innerText = index;
+                });
+                saveOrder(updates);
+            }
+        });
+    }
+   
+    async function saveOrder(items) {
+        await fetch('/api/links/reorder', { method: 'POST', headers: { 'Authorization': 'Bearer '+TOKEN }, body: JSON.stringify({ items }) });
+    }
+
+    function renderTable() {
+      const tbody = document.querySelector('#link-table tbody');
+      if(!DATA.links.length) return tbody.innerHTML = '<tr><td colspan="5" style="text-align:center">No Data</td></tr>';
+      tbody.innerHTML = DATA.links.map(l => \`
+        <tr data-id="\${l.id}" class="draggable-item">
+          <td><input type="checkbox" class="chk" value="\${l.id}"></td>
+          <td>
+            <div style="font-weight:bold;">
+                \${l.title}
+                \${l.badge ? \`<span class="badge-preview" style="background:\${l.badgeBg||'#3b82f6'}">\${l.badge}</span>\` : ''}
+            </div>
+            <div style="font-size:12px; color:#999; max-width:200px; overflow:hidden; text-overflow:ellipsis;">\${l.url}</div>
+          </td>
+          <td><span style="background:#f1f5f9; padding:2px 8px; border-radius:4px; font-size:12px;">\${l.category}</span></td>
+          <td class="sort-val">\${l.sort||0}</td>
+          <td>
+            <button class="btn btn-primary btn-sm" onclick="editLink('\${l.id}')">编辑</button>
+            <button class="btn btn-danger btn-sm" onclick="delLink('\${l.id}')">删除</button>
+          </td>
+        </tr>
+      \`).join('');
+     
+      document.getElementById('check-all').onclick = function() {
+        document.querySelectorAll('.chk').forEach(c => c.checked = this.checked);
+      }
+    }
+
+    function updateCatList() {
+      const dl = document.getElementById('cat-list');
+      dl.innerHTML = '';
+      const configCats = DATA.config.categories || [];
+      const linkCats = [...new Set(DATA.links.map(l => l.category).filter(Boolean))];
+      const cats = [...new Set([...configCats, ...linkCats])];
+      cats.forEach(c => {
+        const opt = document.createElement('option');
+        opt.value = c;
+        dl.appendChild(opt);
+      });
+    }
+
+    function showEditor(reset = true) {
+      document.getElementById('editor').style.display = 'block';
+      if(reset) {
+          document.getElementById('editor-title').innerText = '新增链接';
+          ['e-id','e-title','e-url','e-icon','e-cat','e-desc','e-badge','e-badge-bg'].forEach(id => document.getElementById(id).value = '');
+          document.getElementById('e-sort').value = 0;
+      } else {
+          document.getElementById('editor-title').innerText = '编辑链接';
+      }
+      document.getElementById('editor').scrollIntoView({behavior:'smooth'});
+    }
+
+    function hideEditor() { document.getElementById('editor').style.display = 'none'; }
+
+    function editLink(id) {
+       const l = DATA.links.find(x => x.id === id);
+       if(!l) return;
+       showEditor(false);
+       document.getElementById('e-id').value = l.id;
+       document.getElementById('e-title').value = l.title;
+       document.getElementById('e-url').value = l.url;
+       document.getElementById('e-icon').value = l.icon || '';
+       document.getElementById('e-cat').value = l.category;
+       document.getElementById('e-sort').value = l.sort || 0;
+       document.getElementById('e-desc').value = l.description || '';
+       document.getElementById('e-badge').value = l.badge || '';
+       document.getElementById('e-badge-bg').value = l.badgeBg || '';
+    }
+
+    async function saveLink() {
+       const link = {
+           id: document.getElementById('e-id').value,
+           title: document.getElementById('e-title').value,
+           url: document.getElementById('e-url').value,
+           icon: document.getElementById('e-icon').value,
+           category: document.getElementById('e-cat').value,
+           sort: document.getElementById('e-sort').value,
+           description: document.getElementById('e-desc').value,
+           badge: document.getElementById('e-badge').value,
+           badgeBg: document.getElementById('e-badge-bg').value
+       };
+       await fetch('/api/link', { method: 'POST', headers: { 'Authorization': 'Bearer '+TOKEN }, body: JSON.stringify(link) });
+       loadAll(); hideEditor(); showToast('Saved');
+    }
+
+    async function delLink(id) { if(confirm('Del?')) { await fetch('/api/link', { method: 'DELETE', headers: { 'Authorization': 'Bearer '+TOKEN }, body: JSON.stringify({id}) }); loadAll(); } }
+    async function batchDel() { const ids = Array.from(document.querySelectorAll('.chk:checked')).map(c => c.value); if(ids.length && confirm('Del '+ids.length+'?')) { await fetch('/api/links/batch', { method: 'DELETE', headers: { 'Authorization': 'Bearer '+TOKEN }, body: JSON.stringify({ids}) }); loadAll(); } }
+
+    function fillConfig() {
+      const c = DATA.config;
+      document.getElementById('c-title').value = c.siteTitle || '';
+      document.getElementById('c-sub').value = c.siteSubtitle || '';
+      document.getElementById('c-footer').value = c.footerText || '';
+      document.getElementById('c-theme').value = c.theme || 'neon';
+      document.getElementById('c-bg').value = c.customBackground || '';
+    }
+
+    async function saveConfig() {
+      const conf = {
+         ...DATA.config,
+         siteTitle: document.getElementById('c-title').value,
+         siteSubtitle: document.getElementById('c-sub').value,
+         footerText: document.getElementById('c-footer').value,
+         theme: document.getElementById('c-theme').value,
+         customBackground: document.getElementById('c-bg').value,
+         showSearch: true
+      };
+      await fetch('/api/config', { method: 'POST', headers: { 'Authorization': 'Bearer '+TOKEN }, body: JSON.stringify(conf) });
+      showToast('Config Saved');
+      loadAll();
+    }
+   
+    async function exportData() {
+      try {
+        const res = await fetch('/api/backup', { headers: { 'Authorization': 'Bearer '+TOKEN } });
+        const blob = await res.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url; a.download = 'neonnav_backup.json';
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      } catch(e) { showToast('Err', true); }
+    }
+    async function importData(input) {
+        const file = input.files[0]; if(!file) return;
+        const reader = new FileReader();
+        reader.onload = async (e) => {
+            const json = JSON.parse(e.target.result);
+            await fetch('/api/restore', { method: 'POST', headers: { 'Authorization': 'Bearer '+TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(json) });
+            showToast('Restored'); loadAll();
+        };
+        reader.readAsText(file);
+    }
+    function showToast(msg, err) { const t = document.getElementById('toast'); t.innerText=msg; t.className = err ? 'toast error show' : 'toast show'; setTimeout(()=>t.classList.remove('show'), 2000); }
+    function setupPasteUpload() {
+        document.getElementById('e-icon').addEventListener('paste', e => handlePaste(e, 64, url => document.getElementById('e-icon').value = url));
+        document.getElementById('e-desc').addEventListener('paste', e => handlePaste(e, 800, url => { const el = document.getElementById('e-desc'); el.setRangeText(\`<img src="\${url}" />\`, el.selectionStart, el.selectionEnd, 'end'); }));
+    }
+    async function handlePaste(e, w, cb) {
+        const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+        for (const item of items) { if (item.kind === 'file') { e.preventDefault(); const base64 = await compressImage(item.getAsFile(), w); cb(base64); showToast('Image pasted'); } }
+    }
+    function compressImage(file, maxWidth) {
+        return new Promise(resolve => { const reader = new FileReader(); reader.onload = e => { const img = new Image(); img.onload = () => { const canvas = document.createElement('canvas'); let w = img.width, h = img.height; if(w>maxWidth){h=Math.round(h*(maxWidth/w));w=maxWidth;} canvas.width=w;canvas.height=h; canvas.getContext('2d').drawImage(img,0,0,w,h); resolve(canvas.toDataURL('image/jpeg',0.7)); }; img.src = e.target.result; }; reader.readAsDataURL(file); });
+    }
+    setupPasteUpload();
+  </script>
+</body>
+</html>`;
+}
