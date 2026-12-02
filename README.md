@@ -69,6 +69,17 @@
 3. 在“链接管理”中添加你的首个链接，填入 URL 后点击“获取信息”，系统会自动帮你抓取图标和标题。
 
 ---
+## 🎉 在线演示 (Live Demo)
+
+你可以直接访问以下链接体验本项目：
+
+* 🌐 前端展示页**：[https://demodhy.momo-makes.workers.dev/](https://demodhy.momo-makes.workers.dev/)
+* 🔐 **后台管理页**：[https://demodhy.momo-makes.workers.dev/admin](https://demodhy.momo-makes.workers.dev/admin)
+
+> **测试账号信息：
+> - **测试密码**：`ADMIN_PASSWORD` （请大写，直接复制）
+> 
+> *注：此测试环境仅用于体验功能，数据可能会随时重置。*
 
 ## 🛡️ 开源协议
 
