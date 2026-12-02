@@ -1,5 +1,5 @@
 /**
- * NeonNav - Cloudflare Workers 单文件导航站 (v2.24 终极精华版)
+ * NeonNav - Cloudflare Workers 单文件导航站 (v2.26 分类与链接同步修复版)
  * 以v2.23为标准，精简所有冗余，保留全部核心功能 + 按最新截图优化弹窗UI
  * 特性全保留：
  * - 前端申请收录 + 后台审核管理（批量通过/拒绝）
@@ -11,7 +11,7 @@
  */
 
 const CONSTANTS = {
-  VERSION: '2.24.0',
+  VERSION: '2.26.0',
   DEFAULT_CONFIG: {
     siteTitle: "NeonNav",
     siteSubtitle: "探索数字宇宙",
@@ -78,19 +78,9 @@ export default {
 // 2. 缓存处理逻辑
 // ==========================================
 async function handleFrontendWithCache(request, env, ctx) {
-  if (request.method !== 'GET') return handleFrontendRequest(request, env);
-
-  const cache = caches.default;
-  const cacheKey = new Request(request.url, request);
-
-  let response = await cache.match(cacheKey);
-  if (response) return response;
-
-  response = await handleFrontendRequest(request, env);
-  response.headers.set('Cache-Control', `public, max-age=${CONSTANTS.CACHE_TTL}`);
-  ctx.waitUntil(cache.put(cacheKey, response.clone()));
-
-  return response;
+  // 导航数据会被后台随时修改，首页 HTML 不再进入 Cache API，
+  // 避免新访客在缓存有效期内看到旧内容。
+  return handleFrontendRequest(request, env);
 }
 
 // ==========================================
@@ -102,16 +92,8 @@ async function handleApiRequest(path, request, env, ctx) {
   try {
     // 公开接口
     if (path === '/api/data' && method === 'GET') {
-      const cache = caches.default;
-      const cacheKey = new Request(request.url, request);
-      let response = await cache.match(cacheKey);
-      if (!response) {
-        const data = await getAllData(env);
-        response = jsonResponse(data);
-        response.headers.set('Cache-Control', `public, max-age=${CONSTANTS.CACHE_TTL}`);
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
-      }
-      return response;
+      // 前端轮询专用：每次都从 KV 读取最新数据，禁止浏览器/CDN缓存。
+      return jsonResponse(await getAllData(env));
     }
 
     // 登录
@@ -248,6 +230,39 @@ async function handleApiRequest(path, request, env, ctx) {
 
       await env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links));
       return jsonResponse({ success: true });
+    }
+
+    // 分类与链接同步：重命名时同步修改链接分类，删除分类时将链接转入备用分类。
+    if (path === '/api/categories/sync' && method === 'POST') {
+      const body = await request.json();
+      const categories = Array.isArray(body.categories)
+        ? [...new Set(body.categories.map(c => sanitizeHtml(String(c || '').trim()).trim()).filter(Boolean))]
+        : [];
+      const renameMap = body.renameMap && typeof body.renameMap === 'object' ? body.renameMap : {};
+      const config = await getKvJson(env, CONSTANTS.KV.CONFIG, CONSTANTS.DEFAULT_CONFIG);
+      const links = await getKvJson(env, CONSTANTS.KV.LINKS, []);
+      const finalCategories = categories.length ? categories : ['默认分类'];
+      const fallbackCategory = finalCategories[0];
+
+      links.forEach(link => {
+        const oldCategory = link.category || '默认分类';
+        const renamedCategory = Object.prototype.hasOwnProperty.call(renameMap, oldCategory)
+          ? renameMap[oldCategory]
+          : oldCategory;
+        link.category = finalCategories.includes(renamedCategory) ? renamedCategory : fallbackCategory;
+      });
+
+      const nextConfig = {
+        ...config,
+        categories: finalCategories,
+        layout: body.layout && typeof body.layout === 'object' ? body.layout : {},
+        categoryIcons: body.categoryIcons && typeof body.categoryIcons === 'object' ? body.categoryIcons : {}
+      };
+      await Promise.all([
+        env.LINKS_DB.put(CONSTANTS.KV.CONFIG, JSON.stringify(nextConfig)),
+        env.LINKS_DB.put(CONSTANTS.KV.LINKS, JSON.stringify(links))
+      ]);
+      return jsonResponse({ success: true, config: nextConfig, linksUpdated: links.length });
     }
 
     // 配置更新
@@ -394,7 +409,15 @@ async function getKvJson(env, key, defaultValue) {
 }
 
 function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'Pragma': 'no-cache'
+    }
+  });
 }
 
 function sanitizeHtml(str) {
@@ -410,7 +433,12 @@ async function handleFrontendRequest(request, env) {
   const ua = request.headers.get('User-Agent') || '';
   const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
   return new Response(renderFrontendHtml(config, links, isMobile), {
-    headers: { 'Content-Type': 'text/html; charset=utf-8' }
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      'Pragma': 'no-cache',
+      'Expires': '0'
+    }
   });
 }
 
@@ -742,6 +770,97 @@ function renderFrontendHtml(config, links, isMobile) {
     });
   };
 
+  // 实时同步：前端每 5 秒从 /api/data 拉取一次最新配置和链接。
+  // 只有数据确实变化时才重新渲染，避免无意义闪烁。
+  let lastRemoteSnapshot = JSON.stringify({ config: AppConfig, links: AppLinks });
+  let liveSyncBusy = false;
+  let liveSyncObserver = null;
+
+  async function syncFrontendData() {
+    if (liveSyncBusy || document.visibilityState === 'hidden') return;
+    liveSyncBusy = true;
+    try {
+      const res = await fetch('/api/data?_=' + Date.now(), {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' }
+      });
+      if (!res.ok) return;
+      const latest = await res.json();
+      if (!latest || !latest.config || !Array.isArray(latest.links)) return;
+
+      const snapshot = JSON.stringify(latest);
+      if (snapshot === lastRemoteSnapshot) return;
+      lastRemoteSnapshot = snapshot;
+
+      const content = document.getElementById('content-scroll');
+      const oldScrollTop = content ? content.scrollTop : 0;
+      const searchInput = document.getElementById('search-input');
+      const mobileSearchInput = document.querySelector('#mobile-search-bar input');
+      const searchValue = (searchInput && searchInput.value) ||
+                          (mobileSearchInput && mobileSearchInput.value) || '';
+
+      // AppConfig/AppLinks 是 const 引用，更新其内容而不是重新赋值。
+      Object.keys(AppConfig).forEach(key => delete AppConfig[key]);
+      Object.assign(AppConfig, latest.config);
+      AppLinks.splice(0, AppLinks.length, ...latest.links);
+
+      document.body.classList.toggle('business', AppConfig.theme === 'business');
+      document.title = AppConfig.siteTitle || 'NeonNav';
+      document.querySelectorAll('.logo-area').forEach(el => {
+        el.textContent = AppConfig.siteTitle || 'NeonNav';
+      });
+      const topBar = document.querySelector('.top-bar');
+      if (topBar) topBar.style.display = AppConfig.showSearch === false ? 'none' : '';
+      let liveBgStyle = document.getElementById('live-custom-bg');
+      if (!liveBgStyle) {
+        liveBgStyle = document.createElement('style');
+        liveBgStyle.id = 'live-custom-bg';
+        document.head.appendChild(liveBgStyle);
+      }
+      liveBgStyle.textContent = AppConfig.customBackground
+        ? 'body.business { --bg: ' + AppConfig.customBackground + ' !important; }'
+        : '';
+
+      renderApp();
+      initObserver();
+
+      if (content) content.scrollTop = oldScrollTop;
+      if (searchValue) {
+        document.querySelectorAll('.search-input').forEach(input => input.value = searchValue);
+        doSearch(searchValue);
+      }
+
+      // 同步访客提交弹窗的分类选项，防止后台新增分类后前端下拉框仍是旧内容。
+      const catSelect = document.getElementById('sub-cat');
+      if (catSelect) {
+        const selected = catSelect.value;
+        catSelect.innerHTML = '';
+        (AppConfig.categories || []).forEach(cat => {
+          const option = document.createElement('option');
+          option.value = cat;
+          option.textContent = cat;
+          catSelect.appendChild(option);
+        });
+        if ([...catSelect.options].some(option => option.value === selected)) {
+          catSelect.value = selected;
+        }
+      }
+    } catch (e) {
+      console.warn('前端实时同步失败，将在下次轮询重试', e);
+    } finally {
+      liveSyncBusy = false;
+    }
+  }
+
+  // 首次加载后启动轮询；页面切回前台时立即同步一次。
+  window.addEventListener('load', () => {
+    setInterval(syncFrontendData, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncFrontendData();
+    });
+  });
+
   function renderApp() {
     const configCats = AppConfig.categories || [];
     const linkCats = [...new Set(AppLinks.map(l => l.category).filter(Boolean))];
@@ -845,11 +964,13 @@ function renderFrontendHtml(config, links, isMobile) {
   }
 
   function initObserver() {
+    if (window.__neonNavObserver) window.__neonNavObserver.disconnect();
     const observer = new IntersectionObserver((entries) => {
       entries.forEach(entry => {
         if(entry.isIntersecting) highlightNav(entry.target.id);
       });
     }, { root: document.getElementById('content-scroll'), threshold: 0.1, rootMargin: "-10% 0px -80% 0px" });
+    window.__neonNavObserver = observer;
     document.querySelectorAll('.cat-section').forEach(el => observer.observe(el));
   }
 
@@ -1415,11 +1536,14 @@ function generateAdminHTML() {
         const rawCategories = [];
         const layout = {};
         const categoryIcons = {};
+        const renameMap = {};
 
         rows.forEach(row => {
             const name = row.querySelector('.name').value.trim();
+            const originalName = row.dataset.originalName || '';
             if(!name) return;
             rawCategories.push(name);
+            if(originalName && originalName !== name) renameMap[originalName] = name;
             const icon = row.querySelector('.icon').value.trim();
             if(icon) categoryIcons[name] = icon;
             layout[name] = {
@@ -1428,25 +1552,26 @@ function generateAdminHTML() {
                 maxRows: parseInt(row.querySelector('.rows').value) || 0
             };
         });
-       
-        DATA.config.categories = [...new Set(rawCategories)];
-        DATA.config.layout = layout;
-        DATA.config.categoryIcons = categoryIcons;
+
+        const categories = [...new Set(rawCategories)];
+        if(!categories.length) categories.push('默认分类');
 
         try {
-            const res = await fetch('/api/config', {
+            const res = await fetch('/api/categories/sync', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer '+TOKEN },
-                body: JSON.stringify(DATA.config)
+                headers: { 'Authorization': 'Bearer '+TOKEN, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ categories, layout, categoryIcons, renameMap })
             });
             const json = await res.json();
-            if(json.success) {
-                showToast('分类配置已保存');
-                loadAll();
+            if(res.ok && json.success) {
+                showToast('分类已保存，链接分类已同步更新');
+                await loadAll();
             } else {
-                showToast('保存失败', true);
+                showToast(json.error || '分类保存失败', true);
             }
-        } catch(e) { showToast('Error', true); }
+        } catch(e) {
+            showToast('保存失败，请检查网络后重试', true);
+        }
     }
 
     function initSortable() {
