@@ -78,14 +78,3 @@
 *Powered by Cloudflare Workers | Crafted with ❤️ by momo-makes*
 
 
-## 🎉 在线演示 (Live Demo)
-
-你可以直接访问以下链接体验本项目：
-
-* 🌐 **前端展示页**：[https://daohangye.lyhuutan815-0dc.workers.dev/](https://daohangye.lyhuutan815-0dc.workers.dev/)
-* 🔐 **后台管理页**：[https://daohangye.lyhuutan815-0dc.workers.dev/admin](https://daohangye.lyhuutan815-0dc.workers.dev/admin)
-
-> **测试账号信息：**
-> - **测试密码**：`ADMIN_PASSWORD` （请大写，直接复制）
-> 
-> *注：此测试环境仅用于体验功能，数据可能会随时重置。*
